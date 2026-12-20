@@ -33,7 +33,7 @@
 
 <div class="card">
   <div class="row" style="justify-content:space-between">
-    <span id="status">Not connected</span><span style="font-size:12px;color:var(--dim)">v3</span>
+    <span id="status">Not connected</span><span id="angle" style="font-variant-numeric:tabular-nums;color:var(--dim)">pan –  tilt –</span><span style="font-size:12px;color:var(--dim)">v4</span>
     <button id="connect" class="primary">Connect</button>
   </div>
   <div class="row" style="margin-top:8px"><button id="connectAll">Connect (show all devices)</button></div>
@@ -48,7 +48,7 @@
   <label>Breath (°) <span class="row"><input id="breath" type="range" min="0" max="1.5" step="0.1" value="0.4"><span class="val" id="breathV"></span></span></label>
   <div class="row" style="margin-top:8px">
     <button id="wiggle" class="primary" disabled>Start wiggle</button>
-    <span style="font-size:13px;color:var(--dim)">Wiggles around the last position you went to.</span>
+    <span style="font-size:13px;color:var(--dim)">Starts from where the gimbal is pointing now.</span>
   </div>
 </div>
 
@@ -56,7 +56,7 @@
   <h2>Saved positions</h2>
   <div id="slots"></div>
   <div class="row">
-    <button id="addSlot">+ Add position</button>
+    <button id="addSlot">+ Save current position</button>
     <button id="recenter" disabled>Recenter</button>
   </div>
 </div>
@@ -137,12 +137,21 @@ async function send(bytes, droppable=false){
   catch(e){ log('write failed: '+errText(e)); return false; }
   finally { busy=false; }
 }
+let cur=null; // latest measured angle
+const fresh = () => cur && performance.now()-cur.t < 4000;
 function onNotify(ev){
   const d=new Uint8Array(ev.target.value.buffer);
   for(let i=0;i+13<=d.length;){
     if(d[i]!==0x55){ i++; continue; }
     const len=d[i+1]|((d[i+2]&3)<<8); if(len<13||i+len>d.length) break;
     const ct=d[i+8], cs=d[i+9], ci=d[i+10];
+    if(cs===0x04 && ci===0x05 && ct!==0x80 && len>=11+6+2){   // status push: angles (see docs)
+      const v=new DataView(d.buffer, d.byteOffset+i+11);
+      const raw=v.getInt16(0,true), pan=v.getInt16(4,true);
+      const x=raw+1800, tilt=-((((x+1800)%3600)+3600)%3600-1800)/10;  // stored offset by 180 deg, sign flipped
+      cur={ yaw:pan/10, pitch:tilt, t:performance.now() };
+      $('angle').textContent=`pan ${cur.yaw.toFixed(1)}°  tilt ${cur.pitch.toFixed(1)}°`;
+    }
     if(ct===0x80 && cs===0x04 && (ci===0x14||ci===0x4c)) {
       const ok=d[i+11]===0; if(!ok) log(`gimbal said NO to ${ci===0x14?'move':'recenter'} (code ${d[i+11]})`);
     }
@@ -168,6 +177,7 @@ async function connect(showAll=false){
     try { step='notify FFF4'; const n=await srv.getCharacteristic(CH_NOTIFY); n.addEventListener('characteristicvaluechanged', onNotify); await n.startNotifications(); }
     catch(e){ log('notify off: '+errText(e)); }
     setConnected(true); log('ready');
+    setTimeout(()=>{ if(wr && !fresh()){ log('no angle yet, asking gimbal for status'); send(frame(0x02,0x04,0x40,0x00,0x34,new Uint8Array([1,1,0,0,0,0]))); } }, 2500);
   }catch(e){ log(`connect failed at "${step}": ${errText(e)}`); wr=null; setConnected(false); }
 }
 $('connect').onclick = () => (wr && dev) ? dev.gatt.disconnect() : connect(false);
@@ -191,11 +201,14 @@ function renderSlots(){
     box.appendChild(d);
   });
 }
-$('addSlot').onclick = () => { slots.push({yaw:base.yaw,pitch:base.pitch,time:3}); saveSlots(); renderSlots(); };
+$('addSlot').onclick = () => {
+  const p = fresh() ? cur : base; if(!fresh()) log('no live angle; saved last commanded position');
+  slots.push({yaw:+p.yaw.toFixed(1), pitch:+p.pitch.toFixed(1), time:3}); saveSlots(); renderSlots(); };
 async function goTo(yaw, pitch, time){
   stopWiggle();
   yaw=clamp(yaw,...LIM.yaw); pitch=clamp(pitch,...LIM.pitch);
-  const dist=Math.max(Math.abs(yaw-base.yaw), Math.abs(pitch-base.pitch));
+  const from = fresh() ? cur : base;
+  const dist=Math.max(Math.abs(yaw-from.yaw), Math.abs(pitch-from.pitch));
   time=Math.max(time||1, dist/LIM.maxGoSpeed, 0.5);   // speed cap
   if(await send(cmdPosition(yaw,pitch,time))){ base={yaw,pitch}; log(`go pan ${yaw}° tilt ${pitch}° in ${time.toFixed(1)} s`); }
 }
@@ -213,7 +226,8 @@ function wiggleTick(){
   let p = ap*noise(t*s,[0.083,0.131,0.207],PH.slice(3,6));
   if(t>breathAt && breathStart<0){ breathStart=t; }
   if(breathStart>=0){ const u=(t-breathStart)/3.5; if(u>=1){ breathStart=-1; breathAt=t+6+Math.random()*12; } else p += +$('breath').value*0.5*(1-Math.cos(2*Math.PI*u)); }
-  let ty=base.yaw+y, tp=base.pitch+p;
+  const env=Math.min(1, t/3);           // fade in from the start position
+  let ty=base.yaw+env*y, tp=base.pitch+env*p;
   if(wLast){ const m=LIM.maxWiggleSpeed*STEP; ty=clamp(ty,wLast.y-m,wLast.y+m); tp=clamp(tp,wLast.p-m,wLast.p+m); }
   ty=clamp(ty,...LIM.yaw); tp=clamp(tp,...LIM.pitch);
   wLast={y:ty,p:tp};
@@ -221,6 +235,8 @@ function wiggleTick(){
 }
 async function startWiggle(){
   if(!wr || wTimer) return;
+  if(fresh()){ base={yaw:cur.yaw, pitch:cur.pitch}; log(`wiggle from pan ${base.yaw.toFixed(1)}° tilt ${base.pitch.toFixed(1)}°`); }
+  else log('no live angle yet; wiggling around last commanded position');
   wT0=performance.now()/1000; wLast={y:base.yaw,p:base.pitch}; breathAt=5+Math.random()*8; breathStart=-1;
   wTimer=setInterval(wiggleTick, STEP*1000);
   $('wiggle').textContent='Stop wiggle'; log('wiggle on');
@@ -263,7 +279,7 @@ document.addEventListener('visibilitychange', ()=>{ if(document.hidden) stopAll(
 for(const [id,u] of [['ampYaw','°'],['ampPitch','°'],['speed','×'],['breath','°'],['jog','']]){
   const f=()=>$(id+'V').textContent=$(id).value+u; $(id).oninput=f; f();
 }
-renderSlots(); setConnected(false); log('page ready (v3)');
+renderSlots(); setConnected(false); log('page ready (v4)');
 })();
 </script>
 </body>
