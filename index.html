@@ -33,9 +33,10 @@
 
 <div class="card">
   <div class="row" style="justify-content:space-between">
-    <span id="status">Not connected</span>
+    <span id="status">Not connected</span><span style="font-size:12px;color:var(--dim)">v2</span>
     <button id="connect" class="primary">Connect</button>
   </div>
+  <div class="row" style="margin-top:8px"><button id="connectAll">Connect (show all devices)</button></div>
   <div style="font-size:13px;color:var(--dim);margin-top:6px">Close the Ronin app first. Camera off for first tests.</div>
 </div>
 
@@ -131,7 +132,7 @@ async function send(bytes, droppable=false){
   while(busy) await new Promise(r=>setTimeout(r,5));
   busy=true;
   try { await (wr.writeValueWithoutResponse ? wr.writeValueWithoutResponse(bytes) : wr.writeValue(bytes)); return true; }
-  catch(e){ log('write failed: '+e.message); return false; }
+  catch(e){ log('write failed: '+errText(e)); return false; }
   finally { busy=false; }
 }
 function onNotify(ev){
@@ -146,18 +147,29 @@ function onNotify(ev){
     i+=len;
   }
 }
-async function connect(){
+const UUID = s => '0000'+s+'-0000-1000-8000-00805f9b34fb';
+const SVC=UUID('fff0'), CH_WRITE=UUID('fff5'), CH_NOTIFY=UUID('fff4');
+const errText = e => e ? ((e.name||'') + ' ' + (e.message||String(e))).trim() : 'unknown error';
+async function connect(showAll=false){
   if(!navigator.bluetooth){ alert('No Web Bluetooth here. On iPhone open this page in the Bluefy app.'); return; }
+  let step='pick device';
   try{
-    dev = await navigator.bluetooth.requestDevice({ filters:[{namePrefix:'DJI RS'}], optionalServices:[0xFFF0] });
+    log(showAll ? 'opening device list (all devices)…' : 'opening device list…');
+    dev = await navigator.bluetooth.requestDevice(showAll
+      ? { acceptAllDevices:true, optionalServices:[SVC] }
+      : { filters:[{namePrefix:'DJI'},{services:[SVC]}], optionalServices:[SVC] });
+    log('picked: '+(dev.name||dev.id));
     dev.addEventListener('gattserverdisconnected', ()=>{ stopAll(false); wr=null; setConnected(false); log('disconnected'); });
-    const srv = await (await dev.gatt.connect()).getPrimaryService(0xFFF0);
-    wr = await srv.getCharacteristic(0xFFF5);
-    try { const n=await srv.getCharacteristic(0xFFF4); n.addEventListener('characteristicvaluechanged', onNotify); await n.startNotifications(); } catch(e){ log('notify off: '+e.message); }
-    setConnected(true); log('connected');
-  }catch(e){ log('connect failed: '+e.message); setConnected(false); }
+    step='connect'; const gatt = await dev.gatt.connect(); log('connected to GATT');
+    step='find service FFF0'; const srv = await gatt.getPrimaryService(SVC);
+    step='find FFF5'; wr = await srv.getCharacteristic(CH_WRITE);
+    try { step='notify FFF4'; const n=await srv.getCharacteristic(CH_NOTIFY); n.addEventListener('characteristicvaluechanged', onNotify); await n.startNotifications(); }
+    catch(e){ log('notify off: '+errText(e)); }
+    setConnected(true); log('ready');
+  }catch(e){ log(`connect failed at "${step}": ${errText(e)}`); wr=null; setConnected(false); }
 }
-$('connect').onclick = () => (wr && dev) ? dev.gatt.disconnect() : connect();
+$('connect').onclick = () => (wr && dev) ? dev.gatt.disconnect() : connect(false);
+$('connectAll').onclick = () => connect(true);
 
 // ---------- base position, saved slots ----------
 let base = { yaw:0, pitch:0 };
