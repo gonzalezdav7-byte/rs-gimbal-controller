@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RS Gimbal Controller</title>
+<style>
+  :root { --bg:#111; --card:#1c1c1e; --text:#eee; --dim:#999; --acc:#3a8dff; --stop:#e5332a; --ok:#2fb35a; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; font:16px/1.4 -apple-system,system-ui,sans-serif; background:var(--bg); color:var(--text);
+         padding:12px 12px calc(110px + env(safe-area-inset-bottom)); }
+  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:0 0 8px; }
+  .card { background:var(--card); border-radius:14px; padding:12px; margin-bottom:12px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  button { font:inherit; border:0; border-radius:10px; padding:12px 14px; background:#2c2c2e; color:var(--text); }
+  button.primary { background:var(--acc); color:#fff; }
+  button:disabled { opacity:.4; }
+  label { display:flex; flex-direction:column; font-size:13px; color:var(--dim); flex:1; min-width:80px; }
+  input[type=number] { font:inherit; padding:8px; border-radius:8px; border:1px solid #333; background:#000; color:var(--text); width:100%; }
+  input[type=range] { width:100%; }
+  #status { font-weight:600; }
+  #status.on { color:var(--ok); }
+  .pad { display:grid; grid-template-columns:repeat(3,64px); grid-template-rows:repeat(3,64px); gap:6px; justify-content:center; }
+  .pad button { padding:0; font-size:22px; user-select:none; -webkit-user-select:none; touch-action:none; }
+  .slot { display:grid; grid-template-columns:1fr 1fr 1fr auto auto; gap:6px; align-items:end; margin-bottom:8px; }
+  #log { font:12px ui-monospace,monospace; color:var(--dim); white-space:pre-wrap; max-height:120px; overflow:auto; }
+  #stop { position:fixed; left:12px; right:12px; bottom:calc(12px + env(safe-area-inset-bottom)); height:84px;
+          font-size:28px; font-weight:800; background:var(--stop); color:#fff; border-radius:18px; }
+  .val { min-width:48px; text-align:right; color:var(--text); }
+</style>
+</head>
+<body>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <span id="status">Not connected</span>
+    <button id="connect" class="primary">Connect</button>
+  </div>
+  <div style="font-size:13px;color:var(--dim);margin-top:6px">Close the Ronin app first. Camera off for first tests.</div>
+</div>
+
+<div class="card">
+  <h2>Wiggle</h2>
+  <label>Pan amount (°) <span class="row"><input id="ampYaw" type="range" min="0" max="3" step="0.1" value="1"><span class="val" id="ampYawV"></span></span></label>
+  <label>Tilt amount (°) <span class="row"><input id="ampPitch" type="range" min="0" max="3" step="0.1" value="0.7"><span class="val" id="ampPitchV"></span></span></label>
+  <label>Speed <span class="row"><input id="speed" type="range" min="0.2" max="2" step="0.1" value="1"><span class="val" id="speedV"></span></span></label>
+  <label>Breath (°) <span class="row"><input id="breath" type="range" min="0" max="1.5" step="0.1" value="0.4"><span class="val" id="breathV"></span></span></label>
+  <div class="row" style="margin-top:8px">
+    <button id="wiggle" class="primary" disabled>Start wiggle</button>
+    <span style="font-size:13px;color:var(--dim)">Wiggles around the last position you went to.</span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Saved positions</h2>
+  <div id="slots"></div>
+  <div class="row">
+    <button id="addSlot">+ Add position</button>
+    <button id="recenter" disabled>Recenter</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Jog (hold)</h2>
+  <div class="pad">
+    <span></span><button data-j="up">▲</button><span></span>
+    <button data-j="left">◀</button><span></span><button data-j="right">▶</button>
+    <span></span><button data-j="down">▼</button><span></span>
+  </div>
+  <label style="margin-top:8px">Jog strength <span class="row"><input id="jog" type="range" min="20" max="400" step="10" value="120"><span class="val" id="jogV"></span></span></label>
+</div>
+
+<div class="card"><h2>Log</h2><div id="log"></div></div>
+
+<button id="stop">STOP</button>
+
+<script>
+'use strict';
+// ---------- limits (hard caps) ----------
+const LIM = { yaw:[-120,120], pitch:[-45,45], maxGoSpeed:30 /* deg/s */, maxWiggleSpeed:3 /* deg/s */, maxAmp:3 };
+const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
+
+// ---------- DJI DUML framing (see docs/ble_protocol_findings.md) ----------
+function crc8(bytes){ let c=0x77; for(const b of bytes){ c^=b; for(let i=0;i<8;i++) c = (c&1) ? (c>>>1)^0x8C : c>>>1; } return c; }
+function crc16(bytes){ let c=0x3692; for(const b of bytes){ c^=b; for(let i=0;i<8;i++) c = (c&1) ? (c>>>1)^0x8408 : c>>>1; } return c; }
+let seq = (Math.random()*0x8000)|0;
+function frame(src, dst, ctype, cset, cid, payload){
+  const len = 11 + payload.length + 2;
+  const f = new Uint8Array(len);
+  f[0]=0x55; f[1]=len&0xff; f[2]=((len>>8)&3)|(1<<2); f[3]=crc8(f.subarray(0,3));
+  f[4]=src; f[5]=dst; seq=(seq+1)&0xffff; f[6]=seq&0xff; f[7]=seq>>8;
+  f[8]=ctype; f[9]=cset; f[10]=cid; f.set(payload, 11);
+  const c=crc16(f.subarray(0,len-2)); f[len-2]=c&0xff; f[len-1]=c>>8;
+  return f;
+}
+function posPayload(yawDeg, pitchDeg, timeS, incremental=false){
+  const b=new ArrayBuffer(8), v=new DataView(b);
+  v.setInt16(0, Math.round(yawDeg*10), true);
+  v.setInt16(2, 0, true);                      // roll stays level
+  v.setInt16(4, Math.round(pitchDeg*10), true);
+  v.setUint8(6, incremental ? 0x00 : 0x01);    // 0x01 = absolute
+  v.setUint8(7, clamp(Math.round(timeS*10), 1, 255));
+  return new Uint8Array(b);
+}
+const cmdPosition = (y,p,t) => frame(0x02,0x04,0x40,0x04,0x14,posPayload(y,p,t));
+const cmdHoldStill = () => frame(0x02,0x04,0x40,0x04,0x14,posPayload(0,0,0.1,true)); // incremental 0 move
+const cmdRecenter = () => frame(0x02,0x04,0x40,0x04,0x4c,new Uint8Array([0xfe,0x01]));
+function cmdStick(tilt, pan){ // values -660..660
+  const b=new ArrayBuffer(9), v=new DataView(b);
+  v.setUint16(0, 1024+clamp(Math.round(tilt),-660,660), true);
+  v.setUint16(2, 1024, true);
+  v.setUint16(4, 1024+clamp(Math.round(pan),-660,660), true);
+  v.setUint8(6,0); v.setUint8(7,0); v.setUint8(8,2);
+  return frame(0x00,0x04,0x00,0x04,0x01,new Uint8Array(b));
+}
+
+// ---------- BLE ----------
+let dev=null, wr=null, busy=false;
+const $ = id => document.getElementById(id);
+function log(s){ const el=$('log'); el.textContent = new Date().toLocaleTimeString()+'  '+s+'\n'+el.textContent.slice(0,3000); }
+function setConnected(on){
+  $('status').textContent = on ? 'Connected: '+(dev && dev.name || 'gimbal') : 'Not connected';
+  $('status').className = on ? 'on' : '';
+  for (const id of ['wiggle','recenter']) $(id).disabled = !on;
+  document.querySelectorAll('.go').forEach(b => b.disabled = !on);
+  $('connect').textContent = on ? 'Disconnect' : 'Connect';
+}
+async function send(bytes, droppable=false){
+  if(!wr) return false;
+  if(busy && droppable) return false;
+  while(busy) await new Promise(r=>setTimeout(r,5));
+  busy=true;
+  try { await (wr.writeValueWithoutResponse ? wr.writeValueWithoutResponse(bytes) : wr.writeValue(bytes)); return true; }
+  catch(e){ log('write failed: '+e.message); return false; }
+  finally { busy=false; }
+}
+function onNotify(ev){
+  const d=new Uint8Array(ev.target.value.buffer);
+  for(let i=0;i+13<=d.length;){
+    if(d[i]!==0x55){ i++; continue; }
+    const len=d[i+1]|((d[i+2]&3)<<8); if(len<13||i+len>d.length) break;
+    const ct=d[i+8], cs=d[i+9], ci=d[i+10];
+    if(ct===0x80 && cs===0x04 && (ci===0x14||ci===0x4c)) {
+      const ok=d[i+11]===0; if(!ok) log(`gimbal said NO to ${ci===0x14?'move':'recenter'} (code ${d[i+11]})`);
+    }
+    i+=len;
+  }
+}
+async function connect(){
+  if(!navigator.bluetooth){ alert('No Web Bluetooth here. On iPhone open this page in the Bluefy app.'); return; }
+  try{
+    dev = await navigator.bluetooth.requestDevice({ filters:[{namePrefix:'DJI RS'}], optionalServices:[0xFFF0] });
+    dev.addEventListener('gattserverdisconnected', ()=>{ stopAll(false); wr=null; setConnected(false); log('disconnected'); });
+    const srv = await (await dev.gatt.connect()).getPrimaryService(0xFFF0);
+    wr = await srv.getCharacteristic(0xFFF5);
+    try { const n=await srv.getCharacteristic(0xFFF4); n.addEventListener('characteristicvaluechanged', onNotify); await n.startNotifications(); } catch(e){ log('notify off: '+e.message); }
+    setConnected(true); log('connected');
+  }catch(e){ log('connect failed: '+e.message); setConnected(false); }
+}
+$('connect').onclick = () => (wr && dev) ? dev.gatt.disconnect() : connect();
+
+// ---------- base position, saved slots ----------
+let base = { yaw:0, pitch:0 };
+let slots = JSON.parse(localStorage.getItem('rs_slots') || 'null') || [{yaw:0,pitch:0,time:3},{yaw:10,pitch:0,time:4},{yaw:-10,pitch:-5,time:4}];
+function saveSlots(){ localStorage.setItem('rs_slots', JSON.stringify(slots)); }
+function renderSlots(){
+  const box=$('slots'); box.innerHTML='';
+  slots.forEach((s,i)=>{
+    const d=document.createElement('div'); d.className='slot';
+    d.innerHTML = `<label>Pan °<input type=number step=0.5 value="${s.yaw}" data-k=yaw></label>
+      <label>Tilt °<input type=number step=0.5 value="${s.pitch}" data-k=pitch></label>
+      <label>Seconds<input type=number step=0.5 min=0.5 value="${s.time}" data-k=time></label>
+      <button class="go primary" ${wr?'':'disabled'}>Go</button><button class=del>✕</button>`;
+    d.querySelectorAll('input').forEach(inp => inp.onchange = () => { s[inp.dataset.k]=parseFloat(inp.value)||0; saveSlots(); });
+    d.querySelector('.go').onclick = () => goTo(s.yaw, s.pitch, s.time);
+    d.querySelector('.del').onclick = () => { slots.splice(i,1); saveSlots(); renderSlots(); };
+    box.appendChild(d);
+  });
+}
+$('addSlot').onclick = () => { slots.push({yaw:base.yaw,pitch:base.pitch,time:3}); saveSlots(); renderSlots(); };
+async function goTo(yaw, pitch, time){
+  stopWiggle();
+  yaw=clamp(yaw,...LIM.yaw); pitch=clamp(pitch,...LIM.pitch);
+  const dist=Math.max(Math.abs(yaw-base.yaw), Math.abs(pitch-base.pitch));
+  time=Math.max(time||1, dist/LIM.maxGoSpeed, 0.5);   // speed cap
+  if(await send(cmdPosition(yaw,pitch,time))){ base={yaw,pitch}; log(`go pan ${yaw}° tilt ${pitch}° in ${time.toFixed(1)} s`); }
+}
+$('recenter').onclick = async () => { stopWiggle(); await send(cmdRecenter()); base={yaw:0,pitch:0}; log('recenter'); };
+
+// ---------- wiggle: smooth summed sines, sent as short absolute moves ----------
+let wTimer=null, wT0=0, wLast=null, breathAt=0, breathStart=-1, wakeLock=null;
+const STEP=0.3; // seconds per segment
+function noise(t, fs, ph){ return (Math.sin(2*Math.PI*fs[0]*t+ph[0]) + 0.6*Math.sin(2*Math.PI*fs[1]*t+ph[1]) + 0.35*Math.sin(2*Math.PI*fs[2]*t+ph[2]))/1.95; }
+const PH=[Math.random()*6,Math.random()*6,Math.random()*6,Math.random()*6,Math.random()*6,Math.random()*6];
+function wiggleTick(){
+  const now=performance.now()/1000, t=now-wT0, s=+$('speed').value;
+  const ay=Math.min(+$('ampYaw').value, LIM.maxAmp), ap=Math.min(+$('ampPitch').value, LIM.maxAmp);
+  let y = ay*noise(t*s,[0.071,0.113,0.191],PH.slice(0,3));
+  let p = ap*noise(t*s,[0.083,0.131,0.207],PH.slice(3,6));
+  if(t>breathAt && breathStart<0){ breathStart=t; }
+  if(breathStart>=0){ const u=(t-breathStart)/3.5; if(u>=1){ breathStart=-1; breathAt=t+6+Math.random()*12; } else p += +$('breath').value*0.5*(1-Math.cos(2*Math.PI*u)); }
+  let ty=base.yaw+y, tp=base.pitch+p;
+  if(wLast){ const m=LIM.maxWiggleSpeed*STEP; ty=clamp(ty,wLast.y-m,wLast.y+m); tp=clamp(tp,wLast.p-m,wLast.p+m); }
+  ty=clamp(ty,...LIM.yaw); tp=clamp(tp,...LIM.pitch);
+  wLast={y:ty,p:tp};
+  send(cmdPosition(ty,tp,STEP), true);
+}
+async function startWiggle(){
+  if(!wr || wTimer) return;
+  wT0=performance.now()/1000; wLast={y:base.yaw,p:base.pitch}; breathAt=5+Math.random()*8; breathStart=-1;
+  wTimer=setInterval(wiggleTick, STEP*1000);
+  $('wiggle').textContent='Stop wiggle'; log('wiggle on');
+  try { if(navigator.wakeLock) wakeLock=await navigator.wakeLock.request('screen'); } catch(e){}
+}
+function stopWiggle(){
+  if(!wTimer) return;
+  clearInterval(wTimer); wTimer=null; $('wiggle').textContent='Start wiggle'; log('wiggle off');
+  if(wakeLock){ wakeLock.release().catch(()=>{}); wakeLock=null; }
+}
+$('wiggle').onclick = () => wTimer ? (stopWiggle(), send(cmdPosition(base.yaw,base.pitch,1))) : startWiggle();
+
+// ---------- jog: stream stick values while held ----------
+let jTimer=null;
+function jogStart(dir){
+  if(!wr) return; stopWiggle(); jogStop(false);
+  const k=+$('jog').value;
+  const v={up:[k,0],down:[-k,0],left:[0,-k],right:[0,k]}[dir];
+  jTimer=setInterval(()=>send(cmdStick(v[0],v[1]), true), 50);
+}
+async function jogStop(sendNeutral=true){
+  if(jTimer){ clearInterval(jTimer); jTimer=null; }
+  if(sendNeutral && wr) for(let i=0;i<3;i++) await send(cmdStick(0,0));
+}
+document.querySelectorAll('[data-j]').forEach(b=>{
+  b.addEventListener('pointerdown', e=>{ e.preventDefault(); b.setPointerCapture(e.pointerId); jogStart(b.dataset.j); });
+  for(const ev of ['pointerup','pointercancel','lostpointercapture']) b.addEventListener(ev, ()=>{ if(jTimer) jogStop(); });
+});
+
+// ---------- STOP ----------
+async function stopAll(sendCmds=true){
+  stopWiggle();
+  if(jTimer){ clearInterval(jTimer); jTimer=null; }
+  if(sendCmds && wr){ for(let i=0;i<3;i++) await send(cmdStick(0,0)); await send(cmdHoldStill()); log('STOP'); }
+}
+$('stop').onclick = () => stopAll(true);
+document.addEventListener('visibilitychange', ()=>{ if(document.hidden) stopAll(true); });
+
+// ---------- sliders ----------
+for(const [id,u] of [['ampYaw','°'],['ampPitch','°'],['speed','×'],['breath','°'],['jog','']]){
+  const f=()=>$(id+'V').textContent=$(id).value+u; $(id).oninput=f; f();
+}
+renderSlots(); setConnected(false);
+</script>
+</body>
+</html>
