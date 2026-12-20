@@ -33,7 +33,7 @@
 
 <div class="card">
   <div class="row" style="justify-content:space-between">
-    <span id="status">Not connected</span><span style="font-size:12px;color:var(--dim)">v2</span>
+    <span id="status">Not connected</span><span style="font-size:12px;color:var(--dim)">v3</span>
     <button id="connect" class="primary">Connect</button>
   </div>
   <div class="row" style="margin-top:8px"><button id="connectAll">Connect (show all devices)</button></div>
@@ -76,6 +76,8 @@
 <button id="stop">STOP</button>
 
 <script>
+window.addEventListener('error', e => { const el=document.getElementById('log'); if(el) el.textContent='PAGE ERROR: '+(e.message||e)+'\n'+el.textContent; });
+(() => {
 'use strict';
 // ---------- limits (hard caps) ----------
 const LIM = { yaw:[-120,120], pitch:[-45,45], maxGoSpeed:30 /* deg/s */, maxWiggleSpeed:3 /* deg/s */, maxAmp:3 };
@@ -147,8 +149,8 @@ function onNotify(ev){
     i+=len;
   }
 }
-const UUID = s => '0000'+s+'-0000-1000-8000-00805f9b34fb';
-const SVC=UUID('fff0'), CH_WRITE=UUID('fff5'), CH_NOTIFY=UUID('fff4');
+const uuid16 = s => '0000'+s+'-0000-1000-8000-00805f9b34fb';
+const SVC=uuid16('fff0'), CH_WRITE=uuid16('fff5'), CH_NOTIFY=uuid16('fff4');
 const errText = e => e ? ((e.name||'') + ' ' + (e.message||String(e))).trim() : 'unknown error';
 async function connect(showAll=false){
   if(!navigator.bluetooth){ alert('No Web Bluetooth here. On iPhone open this page in the Bluefy app.'); return; }
@@ -261,7 +263,8 @@ document.addEventListener('visibilitychange', ()=>{ if(document.hidden) stopAll(
 for(const [id,u] of [['ampYaw','°'],['ampPitch','°'],['speed','×'],['breath','°'],['jog','']]){
   const f=()=>$(id+'V').textContent=$(id).value+u; $(id).oninput=f; f();
 }
-renderSlots(); setConnected(false);
+renderSlots(); setConnected(false); log('page ready (v3)');
+})();
 </script>
 </body>
 </html>
