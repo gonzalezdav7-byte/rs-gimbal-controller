@@ -33,7 +33,7 @@
 
 <div class="card">
   <div class="row" style="justify-content:space-between">
-    <span id="status">Not connected</span><span id="angle" style="font-variant-numeric:tabular-nums;color:var(--dim)">pan –  tilt –</span><span style="font-size:12px;color:var(--dim)">v4</span>
+    <span id="status">Not connected</span><span id="angle" style="font-variant-numeric:tabular-nums;color:var(--dim)">pan –  tilt –</span><span style="font-size:12px;color:var(--dim)">v5</span>
     <button id="connect" class="primary">Connect</button>
   </div>
   <div class="row" style="margin-top:8px"><button id="connectAll">Connect (show all devices)</button></div>
@@ -49,6 +49,17 @@
   <div class="row" style="margin-top:8px">
     <button id="wiggle" class="primary" disabled>Start wiggle</button>
     <span style="font-size:13px;color:var(--dim)">Starts from where the gimbal is pointing now.</span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Pan sweep</h2>
+  <label>Width (° total) <span class="row"><input id="swW" type="range" min="2" max="120" step="1" value="30"><span class="val" id="swWV"></span></span></label>
+  <label>Speed (°/s) <span class="row"><input id="swS" type="range" min="1" max="30" step="0.5" value="5"><span class="val" id="swSV"></span></span></label>
+  <label>Pause at each end (s) <span class="row"><input id="swH" type="range" min="0" max="10" step="0.5" value="1"><span class="val" id="swHV"></span></span></label>
+  <div class="row" style="margin-top:8px">
+    <button id="sweep" class="primary" disabled>Start sweep</button>
+    <span style="font-size:13px;color:var(--dim)">Left and right around where it points now, until you stop it.</span>
   </div>
 </div>
 
@@ -124,7 +135,7 @@ function log(s){ const el=$('log'); el.textContent = new Date().toLocaleTimeStri
 function setConnected(on){
   $('status').textContent = on ? 'Connected: '+(dev && dev.name || 'gimbal') : 'Not connected';
   $('status').className = on ? 'on' : '';
-  for (const id of ['wiggle','recenter']) $(id).disabled = !on;
+  for (const id of ['wiggle','sweep','recenter']) $(id).disabled = !on;
   document.querySelectorAll('.go').forEach(b => b.disabled = !on);
   $('connect').textContent = on ? 'Disconnect' : 'Connect';
 }
@@ -205,14 +216,14 @@ $('addSlot').onclick = () => {
   const p = fresh() ? cur : base; if(!fresh()) log('no live angle; saved last commanded position');
   slots.push({yaw:+p.yaw.toFixed(1), pitch:+p.pitch.toFixed(1), time:3}); saveSlots(); renderSlots(); };
 async function goTo(yaw, pitch, time){
-  stopWiggle();
+  stopWiggle(); stopSweep();
   yaw=clamp(yaw,...LIM.yaw); pitch=clamp(pitch,...LIM.pitch);
   const from = fresh() ? cur : base;
   const dist=Math.max(Math.abs(yaw-from.yaw), Math.abs(pitch-from.pitch));
   time=Math.max(time||1, dist/LIM.maxGoSpeed, 0.5);   // speed cap
   if(await send(cmdPosition(yaw,pitch,time))){ base={yaw,pitch}; log(`go pan ${yaw}° tilt ${pitch}° in ${time.toFixed(1)} s`); }
 }
-$('recenter').onclick = async () => { stopWiggle(); await send(cmdRecenter()); base={yaw:0,pitch:0}; log('recenter'); };
+$('recenter').onclick = async () => { stopWiggle(); stopSweep(); await send(cmdRecenter()); base={yaw:0,pitch:0}; log('recenter'); };
 
 // ---------- wiggle: smooth summed sines, sent as short absolute moves ----------
 let wTimer=null, wT0=0, wLast=null, breathAt=0, breathStart=-1, wakeLock=null;
@@ -235,6 +246,7 @@ function wiggleTick(){
 }
 async function startWiggle(){
   if(!wr || wTimer) return;
+  stopSweep();
   if(fresh()){ base={yaw:cur.yaw, pitch:cur.pitch}; log(`wiggle from pan ${base.yaw.toFixed(1)}° tilt ${base.pitch.toFixed(1)}°`); }
   else log('no live angle yet; wiggling around last commanded position');
   wT0=performance.now()/1000; wLast={y:base.yaw,p:base.pitch}; breathAt=5+Math.random()*8; breathStart=-1;
@@ -249,10 +261,42 @@ function stopWiggle(){
 }
 $('wiggle').onclick = () => wTimer ? (stopWiggle(), send(cmdPosition(base.yaw,base.pitch,1))) : startWiggle();
 
+// ---------- pan sweep: back-and-forth absolute moves, tilt held ----------
+let swTimer=null, swCenter=null, swDir=1, swOn=false;
+function sweepLeg(first){
+  if(!swOn || !wr) return;
+  const w=+$('swW').value, half=w/2;
+  const target=clamp(swCenter.yaw + swDir*half, ...LIM.yaw);
+  const from = first ? swCenter.yaw : clamp(swCenter.yaw - swDir*half, ...LIM.yaw);
+  const dist=Math.abs(target-from);
+  const speed=Math.min(+$('swS').value, LIM.maxGoSpeed);
+  const t=clamp(dist/speed, 0.5, 25.5);           // 25.5 s is the longest single move the gimbal takes
+  send(cmdPosition(target, swCenter.pitch, t));
+  base={yaw:target, pitch:swCenter.pitch};
+  swDir=-swDir;
+  swTimer=setTimeout(()=>sweepLeg(false), (t + +$('swH').value)*1000);
+}
+async function startSweep(){
+  if(!wr || swOn) return;
+  stopWiggle(); if(jTimer) jogStop();
+  swCenter = fresh() ? {yaw:cur.yaw, pitch:cur.pitch} : {...base};
+  swCenter.yaw = clamp(swCenter.yaw, LIM.yaw[0]+1, LIM.yaw[1]-1);
+  log(`sweep ${$('swW').value}° around pan ${swCenter.yaw.toFixed(1)}° tilt ${swCenter.pitch.toFixed(1)}°`);
+  swOn=true; swDir=1; $('sweep').textContent='Stop sweep';
+  try { if(navigator.wakeLock && !wakeLock) wakeLock=await navigator.wakeLock.request('screen'); } catch(e){}
+  sweepLeg(true);
+}
+function stopSweep(){
+  if(!swOn) return;
+  swOn=false; clearTimeout(swTimer); swTimer=null; $('sweep').textContent='Start sweep'; log('sweep off');
+  if(wakeLock && !wTimer){ wakeLock.release().catch(()=>{}); wakeLock=null; }
+}
+$('sweep').onclick = () => swOn ? (stopSweep(), send(cmdHoldStill())) : startSweep();
+
 // ---------- jog: stream stick values while held ----------
 let jTimer=null;
 function jogStart(dir){
-  if(!wr) return; stopWiggle(); jogStop(false);
+  if(!wr) return; stopWiggle(); stopSweep(); jogStop(false);
   const k=+$('jog').value;
   const v={up:[k,0],down:[-k,0],left:[0,-k],right:[0,k]}[dir];
   jTimer=setInterval(()=>send(cmdStick(v[0],v[1]), true), 50);
@@ -268,7 +312,7 @@ document.querySelectorAll('[data-j]').forEach(b=>{
 
 // ---------- STOP ----------
 async function stopAll(sendCmds=true){
-  stopWiggle();
+  stopWiggle(); stopSweep();
   if(jTimer){ clearInterval(jTimer); jTimer=null; }
   if(sendCmds && wr){ for(let i=0;i<3;i++) await send(cmdStick(0,0)); await send(cmdHoldStill()); log('STOP'); }
 }
@@ -276,10 +320,10 @@ $('stop').onclick = () => stopAll(true);
 document.addEventListener('visibilitychange', ()=>{ if(document.hidden) stopAll(true); });
 
 // ---------- sliders ----------
-for(const [id,u] of [['ampYaw','°'],['ampPitch','°'],['speed','×'],['breath','°'],['jog','']]){
+for(const [id,u] of [['ampYaw','°'],['ampPitch','°'],['speed','×'],['breath','°'],['jog',''],['swW','°'],['swS','°/s'],['swH',' s']]){
   const f=()=>$(id+'V').textContent=$(id).value+u; $(id).oninput=f; f();
 }
-renderSlots(); setConnected(false); log('page ready (v4)');
+renderSlots(); setConnected(false); log('page ready (v5)');
 })();
 </script>
 </body>
