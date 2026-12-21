@@ -8,7 +8,7 @@
   :root { --bg:#111; --card:#1c1c1e; --text:#eee; --dim:#999; --acc:#3a8dff; --stop:#e5332a; --ok:#2fb35a; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   body { margin:0; font:16px/1.4 -apple-system,system-ui,sans-serif; background:var(--bg); color:var(--text);
-         padding:12px 12px calc(110px + env(safe-area-inset-bottom)); }
+         padding:12px 12px calc(80px + env(safe-area-inset-bottom)); }
   h2 { font-size:15px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:0 0 8px; }
   .card { background:var(--card); border-radius:14px; padding:12px; margin-bottom:12px; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
@@ -24,8 +24,8 @@
   .pad button { padding:0; font-size:22px; user-select:none; -webkit-user-select:none; touch-action:none; }
   .slot { display:grid; grid-template-columns:1fr 1fr 1fr auto auto; gap:6px; align-items:end; margin-bottom:8px; }
   #log { font:12px ui-monospace,monospace; color:var(--dim); white-space:pre-wrap; max-height:120px; overflow:auto; }
-  #stop { position:fixed; left:12px; right:12px; bottom:calc(12px + env(safe-area-inset-bottom)); height:84px;
-          font-size:28px; font-weight:800; background:var(--stop); color:#fff; border-radius:18px; }
+  #stop { position:fixed; right:14px; bottom:calc(14px + env(safe-area-inset-bottom)); width:76px; height:52px; padding:0;
+          font-size:16px; font-weight:700; background:var(--stop); color:#fff; border-radius:26px; box-shadow:0 4px 14px rgba(0,0,0,.35); }
   .val { min-width:48px; text-align:right; color:var(--text); }
 </style>
 </head>
@@ -33,7 +33,7 @@
 
 <div class="card">
   <div class="row" style="justify-content:space-between">
-    <span id="status">Not connected</span><span id="angle" style="font-variant-numeric:tabular-nums;color:var(--dim)">pan –  tilt –</span><span style="font-size:12px;color:var(--dim)">v5</span>
+    <span id="status">Not connected</span><span id="angle" style="font-variant-numeric:tabular-nums;color:var(--dim)">pan –  tilt –</span><span style="font-size:12px;color:var(--dim)">v6</span>
     <button id="connect" class="primary">Connect</button>
   </div>
   <div class="row" style="margin-top:8px"><button id="connectAll">Connect (show all devices)</button></div>
@@ -149,6 +149,9 @@ async function send(bytes, droppable=false){
   finally { busy=false; }
 }
 let cur=null; // latest measured angle
+// Exact reply the Ronin app sends to every keep-alive ping (captured 2026-12-20)
+const PING_ACK = new Uint8Array([0x55,0x0e,0x04,0x66,0x02,0x27,0x00,0x00,0x80,0x00,0x00,0x00,0x1e,0xd3]);
+let pings=0, connAt=0, hbTimer=null;
 const fresh = () => cur && performance.now()-cur.t < 4000;
 function onNotify(ev){
   const d=new Uint8Array(ev.target.value.buffer);
@@ -162,6 +165,9 @@ function onNotify(ev){
       const x=raw+1800, tilt=-((((x+1800)%3600)+3600)%3600-1800)/10;  // stored offset by 180 deg, sign flipped
       cur={ yaw:pan/10, pitch:tilt, t:performance.now() };
       $('angle').textContent=`pan ${cur.yaw.toFixed(1)}°  tilt ${cur.pitch.toFixed(1)}°`;
+    }
+    if(ct===0x40 && cs===0x00 && ci===0x00 && d[i+4]===0x27){   // gimbal keep-alive ping (1/s): must be answered or it drops us
+      send(PING_ACK); pings++;
     }
     if(ct===0x80 && cs===0x04 && (ci===0x14||ci===0x4c)) {
       const ok=d[i+11]===0; if(!ok) log(`gimbal said NO to ${ci===0x14?'move':'recenter'} (code ${d[i+11]})`);
@@ -181,13 +187,16 @@ async function connect(showAll=false){
       ? { acceptAllDevices:true, optionalServices:[SVC] }
       : { filters:[{namePrefix:'DJI'},{services:[SVC]}], optionalServices:[SVC] });
     log('picked: '+(dev.name||dev.id));
-    dev.addEventListener('gattserverdisconnected', ()=>{ stopAll(false); wr=null; setConnected(false); log('disconnected'); });
+    dev.addEventListener('gattserverdisconnected', ()=>{ stopAll(false); wr=null; clearInterval(hbTimer); setConnected(false);
+      log(`disconnected after ${((performance.now()-connAt)/1000).toFixed(0)} s (${pings} pings answered)`); });
     step='connect'; const gatt = await dev.gatt.connect(); log('connected to GATT');
     step='find service FFF0'; const srv = await gatt.getPrimaryService(SVC);
     step='find FFF5'; wr = await srv.getCharacteristic(CH_WRITE);
     try { step='notify FFF4'; const n=await srv.getCharacteristic(CH_NOTIFY); n.addEventListener('characteristicvaluechanged', onNotify); await n.startNotifications(); }
     catch(e){ log('notify off: '+errText(e)); }
-    setConnected(true); log('ready');
+    setConnected(true); connAt=performance.now(); pings=0; log('ready');
+    // the Ronin app also polls this every 0.5 s; copy it as a second keep-alive
+    clearInterval(hbTimer); hbTimer=setInterval(()=>send(frame(0x02,0xe5,0x40,0x00,0x0e,new Uint8Array(0)), true), 500);
     setTimeout(()=>{ if(wr && !fresh()){ log('no angle yet, asking gimbal for status'); send(frame(0x02,0x04,0x40,0x00,0x34,new Uint8Array([1,1,0,0,0,0]))); } }, 2500);
   }catch(e){ log(`connect failed at "${step}": ${errText(e)}`); wr=null; setConnected(false); }
 }
@@ -323,7 +332,7 @@ document.addEventListener('visibilitychange', ()=>{ if(document.hidden) stopAll(
 for(const [id,u] of [['ampYaw','°'],['ampPitch','°'],['speed','×'],['breath','°'],['jog',''],['swW','°'],['swS','°/s'],['swH',' s']]){
   const f=()=>$(id+'V').textContent=$(id).value+u; $(id).oninput=f; f();
 }
-renderSlots(); setConnected(false); log('page ready (v5)');
+renderSlots(); setConnected(false); log('page ready (v6)');
 })();
 </script>
 </body>
